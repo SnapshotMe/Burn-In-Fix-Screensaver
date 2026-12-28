@@ -17,6 +17,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <cwchar>
+#include <exception>
 #include <initializer_list>
 #include <vector>
 
@@ -40,6 +41,10 @@ constexpr UINT_PTR kTimerId = 1;
 constexpr wchar_t kRegPath[] = L"Software\\FixBurnInScr";
 constexpr wchar_t kScrClass[] = L"FixBurnInScrClass";
 constexpr wchar_t kCfgClass[] = L"FixBurnInCfgClass";
+
+constexpr GUID kGuidConsoleDisplayState = {
+    0x6fe69556, 0x704a, 0x47a0, { 0x8f, 0x24, 0xc2, 0x8d, 0x93, 0x6f, 0xda, 0x47 }
+};
 
 const wchar_t* kPatternNames[kTotalCount] = {
     L"1. Black-White Checkerboard (64x64)",
@@ -121,8 +126,16 @@ static void SaveSettings(const AppSettings& s) {
 }
 
 static inline int PosMod(int a, int m) {
+    if (m <= 0) return 0;
     int r = a % m;
     return r < 0 ? r + m : r;
+}
+
+static inline int WrapOffset(double value, int period) {
+    if (period <= 0 || !std::isfinite(value)) return 0;
+    double m = std::fmod(value, static_cast<double>(period));
+    int r = static_cast<int>(m);
+    return r < 0 ? r + period : r;
 }
 
 static inline double Frac(double v) {
@@ -159,8 +172,8 @@ static inline uint32_t ScreenBlendPx(uint32_t dst, uint32_t src) {
     return 0xFF000000u | (r << 16) | (g << 8) | b;
 }
 
-static inline void FillRowU32(uint32_t* dst, int count, uint32_t color) {
-    for (int i = 0; i < count; ++i) dst[i] = color;
+static inline void FillRowU32(uint32_t* dst, size_t count, uint32_t color) {
+    for (size_t i = 0; i < count; ++i) dst[i] = color;
 }
 
 static inline void FillRowFromTile(uint32_t* dst, const uint32_t* tileRow, int tileW, int dstW, int offsetX) {
@@ -349,6 +362,24 @@ public:
         radRetro_ = BuildHardBandsLut(84 * kRadialSub, 84.0f, {
             {0, 14, 0xFF0066FFu}, {28, 42, 0xFFFF00FFu}, {56, 70, 0xFF00FF66u}
         });
+
+        SYSTEM_INFO si{};
+        GetSystemInfo(&si);
+        int cores = std::max(1, static_cast<int>(si.dwNumberOfProcessors));
+        workerCount_ = std::min(7, cores - 1);
+        if (workerCount_ > 0) {
+            work_ = CreateThreadpoolWork(ThreadPoolCallback, this, nullptr);
+        }
+    }
+
+    PatternRenderer(const PatternRenderer&) = delete;
+    PatternRenderer& operator=(const PatternRenderer&) = delete;
+
+    ~PatternRenderer() {
+        if (work_) {
+            CloseThreadpoolWork(work_);
+            work_ = nullptr;
+        }
     }
 
     void Render(uint32_t* dst, int w, int h, int idx, double elapsedSec, bool turbo) {
@@ -360,50 +391,50 @@ public:
 
         switch (idx) {
             case 0:
-                RenderTile(dst, w, h, tileBw64_, 64, 64, static_cast<int>(t / (turbo ? 0.06 : 0.10) * 64.0), 0);
+                RenderTile(dst, w, h, tileBw64_, 64, 64, WrapOffset(t / (turbo ? 0.06 : 0.10) * 64.0, 64), 0);
                 break;
             case 1:
-                RenderRgbCycle(dst, w * h, elapsedSec, turbo ? 2.0 : 4.0);
+                RenderRgbCycle(dst, static_cast<size_t>(w) * h, elapsedSec, turbo ? 2.0 : 4.0);
                 break;
             case 2:
-                RenderStripX(dst, w, h, stripBlocks100_, static_cast<int>(t / (turbo ? 0.45 : 1.50) * 300.0));
+                RenderStripX(dst, w, h, stripBlocks100_, WrapOffset(t / (turbo ? 0.45 : 1.50) * 300.0, static_cast<int>(stripBlocks100_.size())));
                 break;
             case 3: {
                 double p = t / (turbo ? 0.08 : 0.15);
-                RenderTile(dst, w, h, tileBw32x4_, 32, 4, static_cast<int>(-p * 32.0), static_cast<int>(-p * 32.0));
+                RenderTile(dst, w, h, tileBw32x4_, 32, 4, WrapOffset(-p * 32.0, 32), WrapOffset(-p * 32.0, 4));
                 break;
             }
             case 4: {
                 double p = t / (turbo ? 0.12 : 0.22);
-                RenderTile(dst, w, h, tileChecker48_, 48, 48, static_cast<int>(p * 48.0), static_cast<int>(p * 48.0));
+                RenderTile(dst, w, h, tileChecker48_, 48, 48, WrapOffset(p * 48.0, 48), WrapOffset(p * 48.0, 48));
                 break;
             }
             case 5:
                 RenderNoiseHorizontal(dst, w, h, elapsedSec, turbo ? 27.0 : 15.0);
                 break;
             case 6:
-                RenderDiagonal(dst, w, h, stripDiag_, static_cast<int>(t / (0.70 * mult) * stripDiag_.size()), true);
+                RenderDiagonal(dst, w, h, stripDiag_, WrapOffset(t / (0.70 * mult) * stripDiag_.size(), static_cast<int>(stripDiag_.size())), true);
                 break;
             case 7:
-                RenderTile(dst, w, h, tileNineBlocks_, 60, 30, 0, static_cast<int>(-t / (turbo ? 0.25 : 0.90) * 30.0));
+                RenderTile(dst, w, h, tileNineBlocks_, 60, 30, 0, WrapOffset(-t / (turbo ? 0.25 : 0.90) * 30.0, 30));
                 break;
             case 8: {
                 double stepDur = (turbo ? 0.09 : 0.16) / 4.0;
-                int step = PosMod(static_cast<int>(std::floor(t / stepDur)), 4);
+                int step = WrapOffset(std::floor(t / stepDur), 4);
                 int ox = (step == 1) ? 64 : (step == 2 ? 192 : (step == 3 ? 128 : 0));
                 int oy = (step == 1) ? 128 : (step == 2 ? 32 : (step == 3 ? 224 : 0));
                 RenderTile(dst, w, h, tileSnow_, 256, 256, ox, oy);
                 break;
             }
             case 9:
-                RenderStripX(dst, w, h, stripBlocks10_, static_cast<int>(t / (turbo ? 0.12 : 0.36) * 30.0));
+                RenderStripX(dst, w, h, stripBlocks10_, WrapOffset(t / (turbo ? 0.12 : 0.36) * 30.0, static_cast<int>(stripBlocks10_.size())));
                 break;
             case 10:
                 EnsurePolarLuts(w, h);
                 DispatchConicAndRadial(dst, w, h, conicStorm_, 6, t / (0.75 * mult), radStorm_, 72, t / (0.55 * mult), 0.15f, 2.2f, false);
                 break;
             case 11:
-                RenderStripY(dst, w, h, stripY1_, static_cast<int>(t / (1.80 * mult) * 600.0));
+                RenderStripY(dst, w, h, stripY1_, WrapOffset(t / (1.80 * mult) * 600.0, static_cast<int>(stripY1_.size())));
                 break;
             case 12:
                 EnsurePolarLuts(w, h);
@@ -412,8 +443,8 @@ public:
             case 13: {
                 double p = t / (0.20 * mult);
                 RenderDualLayerTile(dst, w, h, tileBw4Bottom_, tileBw4Top_, 64, 32,
-                    static_cast<int>(p * 96.0), static_cast<int>(p * 32.0),
-                    static_cast<int>(p * 32.0), static_cast<int>(p * 32.0));
+                    WrapOffset(p * 96.0, 64), WrapOffset(p * 32.0, 32),
+                    WrapOffset(p * 32.0, 64), WrapOffset(p * 32.0, 32));
                 break;
             }
             case 14:
@@ -421,42 +452,46 @@ public:
                 DispatchConicAndRadial(dst, w, h, conicWarp_, 4, t / (1.10 * mult), radWarp_, 64, t / (0.50 * mult), 0.15f, 2.2f, false);
                 break;
             case 15:
-                RenderStripY(dst, w, h, stripY2_, static_cast<int>(t / (0.15 * mult) * 20.0));
+                RenderStripY(dst, w, h, stripY2_, WrapOffset(t / (0.15 * mult) * 20.0, static_cast<int>(stripY2_.size())));
                 break;
             case 16:
                 RenderNoiseVertical(dst, w, h, elapsedSec, turbo ? 27.0 : 15.0);
                 break;
             case 17:
-                RenderTile(dst, w, h, tileBw32x16_, 32, 16, static_cast<int>(-t / (turbo ? 0.06 : 0.10) * 32.0), 0);
+                RenderTile(dst, w, h, tileBw32x16_, 32, 16, WrapOffset(-t / (turbo ? 0.06 : 0.10) * 32.0, 32), 0);
                 break;
             case 18:
-                RenderStripX(dst, w, h, stripX1_, static_cast<int>(t / (0.60 * mult) * 120.0));
+                RenderStripX(dst, w, h, stripX1_, WrapOffset(t / (0.60 * mult) * 120.0, static_cast<int>(stripX1_.size())));
                 break;
             case 19:
-                RenderStripX(dst, w, h, stripX2_, static_cast<int>(t / (0.15 * mult) * 18.0));
+                RenderStripX(dst, w, h, stripX2_, WrapOffset(t / (0.15 * mult) * 18.0, static_cast<int>(stripX2_.size())));
                 break;
             case 20:
                 EnsurePolarLuts(w, h);
                 DispatchPlasma(dst, w, h, t / (0.60 * mult), t / (0.45 * mult));
                 break;
             case 21:
-                RenderDiagonal(dst, w, h, stripEmi_, static_cast<int>(t / (turbo ? 0.09 : 0.15) * stripEmi_.size()), false);
+                RenderDiagonal(dst, w, h, stripEmi_, WrapOffset(t / (turbo ? 0.09 : 0.15) * stripEmi_.size(), static_cast<int>(stripEmi_.size())), false);
                 break;
             case 22:
                 DispatchMagStorm(dst, w, h, t / (0.55 * mult), t / (0.42 * mult));
                 break;
             case 23:
-                RenderPixelFall(dst, w, h, static_cast<int>(-t / (0.18 * mult) * 24.0), static_cast<int>(-t / (0.25 * mult) * 18.0));
+                RenderPixelFall(dst, w, h,
+                    WrapOffset(-t / (0.18 * mult) * 24.0, static_cast<int>(pixelFallA_.size())),
+                    WrapOffset(-t / (0.25 * mult) * 18.0, static_cast<int>(pixelFallB_.size())));
                 break;
             case 24:
-                RenderCrossGrid(dst, w, h, static_cast<int>(-t / (0.28 * mult) * 54.0), static_cast<int>(-t / (0.22 * mult) * 54.0));
+                RenderCrossGrid(dst, w, h,
+                    WrapOffset(-t / (0.28 * mult) * 54.0, static_cast<int>(crossGridV_.size())),
+                    WrapOffset(-t / (0.22 * mult) * 54.0, static_cast<int>(crossGridH_.size())));
                 break;
             case 25:
                 EnsurePolarLuts(w, h);
                 DispatchConicAndRadial(dst, w, h, conicFission_, 1, t / (2.40 * mult), radFission_, 40, t / (0.35 * mult), 2.5f, 0.1f, false);
                 break;
             case 26:
-                RenderStripX(dst, w, h, stripSpectrum_, static_cast<int>(-t / (0.60 * mult) * 240.0));
+                RenderStripX(dst, w, h, stripSpectrum_, WrapOffset(-t / (0.60 * mult) * 240.0, static_cast<int>(stripSpectrum_.size())));
                 break;
             case 27:
                 EnsurePolarLuts(w, h);
@@ -467,7 +502,6 @@ public:
 
 private:
     struct PolarTask {
-        const PatternRenderer* self = nullptr;
         uint32_t* dst = nullptr;
         int w = 0, h = 0;
         int mode = 0;
@@ -480,51 +514,35 @@ private:
         uint32_t lenA = 1, lenB = 1;
         bool screenBlend = false;
         float cxA = 0, cyA = 0, cxB = 0, cyB = 0;
-        volatile LONG nextBand = 0;
         int bandCount = 1;
     };
 
-    static void RunPolarWorker(PolarTask& t) {
+    void RunPolarWorker() const {
         for (;;) {
-            LONG b = InterlockedIncrement(&t.nextBand) - 1;
-            if (b >= t.bandCount) break;
-            int y0 = static_cast<int>(static_cast<int64_t>(b) * t.h / t.bandCount);
-            int y1 = static_cast<int>(static_cast<int64_t>(b + 1) * t.h / t.bandCount);
-            t.self->RenderPolarRows(t, y0, y1);
+            LONG b = InterlockedIncrement(&activeNextBand_) - 1;
+            if (b >= activeTask_.bandCount) break;
+            int y0 = static_cast<int>(static_cast<int64_t>(b) * activeTask_.h / activeTask_.bandCount);
+            int y1 = static_cast<int>(static_cast<int64_t>(b + 1) * activeTask_.h / activeTask_.bandCount);
+            RenderPolarRows(activeTask_, y0, y1);
         }
     }
 
     static VOID CALLBACK ThreadPoolCallback(PTP_CALLBACK_INSTANCE, PVOID ctx, PTP_WORK) {
-        RunPolarWorker(*static_cast<PolarTask*>(ctx));
+        static_cast<const PatternRenderer*>(ctx)->RunPolarWorker();
     }
 
     void DispatchPolar(PolarTask& task) const {
-        if (task.h < 256) {
+        if (task.h < 256 || workerCount_ <= 0 || !work_) {
             task.bandCount = 1;
-            task.nextBand = 0;
             RenderPolarRows(task, 0, task.h);
             return;
         }
-        SYSTEM_INFO si{};
-        GetSystemInfo(&si);
-        int cores = std::max(1, static_cast<int>(si.dwNumberOfProcessors));
-        int workerCount = std::min(7, cores - 1);
-        task.bandCount = std::min(16, std::max(1, task.h / 32));
-        task.nextBand = 0;
-
-        if (workerCount <= 0) {
-            RunPolarWorker(task);
-            return;
-        }
-        PTP_WORK work = CreateThreadpoolWork(ThreadPoolCallback, &task, nullptr);
-        if (!work) {
-            RunPolarWorker(task);
-            return;
-        }
-        for (int i = 0; i < workerCount; ++i) SubmitThreadpoolWork(work);
-        RunPolarWorker(task);
-        WaitForThreadpoolWorkCallbacks(work, FALSE);
-        CloseThreadpoolWork(work);
+        activeTask_ = task;
+        activeTask_.bandCount = std::min(16, std::max(1, task.h / 32));
+        InterlockedExchange(&activeNextBand_, 0);
+        for (int i = 0; i < workerCount_; ++i) SubmitThreadpoolWork(work_);
+        RunPolarWorker();
+        WaitForThreadpoolWorkCallbacks(work_, FALSE);
     }
 
     void RenderPolarRows(const PolarTask& t, int y0, int y1) const {
@@ -586,12 +604,11 @@ private:
     }
 
     void EnsurePolarLuts(int w, int h) {
-        if (lutW_ == w && lutH_ == h && angleLut_.size() == static_cast<size_t>(w) * h) return;
-        lutW_ = w;
-        lutH_ = h;
         size_t total = static_cast<size_t>(w) * h;
-        angleLut_.resize(total);
-        distLut_.resize(total);
+        if (lutW_ == w && lutH_ == h && angleLut_.size() == total && distLut_.size() == total) return;
+
+        std::vector<uint16_t> newAngle(total);
+        std::vector<uint16_t> newDist(total);
 
         float cx = w * 0.5f;
         float cy = h * 0.5f;
@@ -603,11 +620,16 @@ private:
             for (int x = 0; x < w; ++x) {
                 float dx = x - cx;
                 double norm = (std::atan2(static_cast<double>(dy), static_cast<double>(dx)) + kPi) * angleScale;
-                angleLut_[row + x] = static_cast<uint16_t>(static_cast<int>(norm) & 0xFFFF);
+                newAngle[row + x] = static_cast<uint16_t>(static_cast<int>(norm) & 0xFFFF);
                 int d = static_cast<int>(std::sqrt(dx * dx + dy2));
-                distLut_[row + x] = static_cast<uint16_t>(d > 65535 ? 65535 : d);
+                newDist[row + x] = static_cast<uint16_t>(d > 65535 ? 65535 : d);
             }
         }
+
+        angleLut_.swap(newAngle);
+        distLut_.swap(newDist);
+        lutW_ = w;
+        lutH_ = h;
     }
 
     void DispatchConicAndRadial(uint32_t* dst, int w, int h,
@@ -615,7 +637,6 @@ private:
         const std::vector<uint32_t>& rad, int radPeriodPx, double radPhase,
         float sMin, float sMax, bool screenBlend) const {
         PolarTask t;
-        t.self = this;
         t.dst = dst;
         t.w = w;
         t.h = h;
@@ -633,7 +654,6 @@ private:
 
     void DispatchSonar(uint32_t* dst, int w, int h, double pCW, double pCCW) const {
         PolarTask t;
-        t.self = this;
         t.dst = dst;
         t.w = w;
         t.h = h;
@@ -645,7 +665,6 @@ private:
 
     void DispatchPlasma(uint32_t* dst, int w, int h, double pA, double pB) const {
         PolarTask t;
-        t.self = this;
         t.dst = dst;
         t.w = w;
         t.h = h;
@@ -663,7 +682,6 @@ private:
 
     void DispatchMagStorm(uint32_t* dst, int w, int h, double pA, double pB) const {
         PolarTask t;
-        t.self = this;
         t.dst = dst;
         t.w = w;
         t.h = h;
@@ -681,7 +699,7 @@ private:
         DispatchPolar(t);
     }
 
-    static void RenderRgbCycle(uint32_t* dst, int totalPx, double elapsed, double period) {
+    static void RenderRgbCycle(uint32_t* dst, size_t totalPx, double elapsed, double period) {
         double p = Frac(elapsed / period);
         uint32_t c0, c1;
         double local;
@@ -702,7 +720,7 @@ private:
     static void RenderStripY(uint32_t* dst, int w, int h, const std::vector<uint32_t>& strip, int offsetY) {
         int len = static_cast<int>(strip.size());
         for (int y = 0; y < h; ++y) {
-            FillRowU32(dst + static_cast<size_t>(y) * w, w, strip[PosMod(y + offsetY, len)]);
+            FillRowU32(dst + static_cast<size_t>(y) * w, static_cast<size_t>(w), strip[PosMod(y + offsetY, len)]);
         }
     }
 
@@ -760,7 +778,7 @@ private:
             for (int y = 0; y < h; ++y) noiseCache_[y] = NextRgb();
         }
         for (int y = 0; y < h; ++y) {
-            FillRowU32(dst + static_cast<size_t>(y) * w, w, noiseCache_[y]);
+            FillRowU32(dst + static_cast<size_t>(y) * w, static_cast<size_t>(w), noiseCache_[y]);
         }
     }
 
@@ -832,12 +850,18 @@ private:
     double lastNoiseTime_ = -10.0;
     std::vector<uint32_t> noiseCache_;
     int noiseLen_ = 0;
+
+    int workerCount_ = 0;
+    PTP_WORK work_ = nullptr;
+    mutable PolarTask activeTask_{};
+    mutable LONG activeNextBand_ = 0;
 };
 
 struct ScrWindowState {
     bool isPreview = false;
     bool isPrimary = false;
     HWND previewHwnd = nullptr;
+    HPOWERNOTIFY powerNotify = nullptr;
     PatternRenderer renderer;
     HDC memDC = nullptr;
     HBITMAP dib = nullptr;
@@ -846,16 +870,20 @@ struct ScrWindowState {
     int bufW = 0;
     int bufH = 0;
     bool hasFrame = false;
+    bool paintPending = false;
     UINT refreshMs = 16;
 
     explicit ScrWindowState(uint32_t seed) : renderer(seed) {}
     ~ScrWindowState() { FreeDib(); }
 
     void FreeDib() {
+        if (dib) GdiFlush();
         if (memDC) {
             if (oldBmp) SelectObject(memDC, oldBmp);
-            if (dib) DeleteObject(dib);
             DeleteDC(memDC);
+        }
+        if (dib) {
+            DeleteObject(dib);
         }
         memDC = nullptr;
         dib = nullptr;
@@ -864,12 +892,12 @@ struct ScrWindowState {
         bufW = 0;
         bufH = 0;
         hasFrame = false;
+        paintPending = false;
     }
 
     void EnsureDib(HDC refDC, int w, int h) {
-        if (w <= 0 || h <= 0) return;
-        if (dib && bufW == w && bufH == h) return;
-        FreeDib();
+        if (!refDC || w <= 0 || h <= 0) return;
+        if (dib && memDC && pixels && bufW == w && bufH == h) return;
 
         BITMAPINFO bmi{};
         bmi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
@@ -880,10 +908,29 @@ struct ScrWindowState {
         bmi.bmiHeader.biCompression = BI_RGB;
 
         void* bits = nullptr;
-        dib = CreateDIBSection(refDC, &bmi, DIB_RGB_COLORS, &bits, nullptr, 0);
-        if (!dib || !bits) return;
-        memDC = CreateCompatibleDC(refDC);
-        oldBmp = static_cast<HBITMAP>(SelectObject(memDC, dib));
+        HBITMAP newDib = CreateDIBSection(refDC, &bmi, DIB_RGB_COLORS, &bits, nullptr, 0);
+        if (!newDib || !bits) {
+            if (newDib) DeleteObject(newDib);
+            return;
+        }
+
+        HDC newDC = CreateCompatibleDC(refDC);
+        if (!newDC) {
+            DeleteObject(newDib);
+            return;
+        }
+
+        HBITMAP newOld = static_cast<HBITMAP>(SelectObject(newDC, newDib));
+        if (!newOld || newOld == HGDI_ERROR) {
+            DeleteDC(newDC);
+            DeleteObject(newDib);
+            return;
+        }
+
+        FreeDib();
+        memDC = newDC;
+        dib = newDib;
+        oldBmp = newOld;
         pixels = static_cast<uint32_t*>(bits);
         bufW = w;
         bufH = h;
@@ -902,6 +949,7 @@ POINT g_initMouse{};
 bool g_mouseInit = false;
 bool g_cursorHidden = false;
 bool g_exiting = false;
+bool g_displayOff = false;
 uint32_t g_sharedSeed = 0;
 
 static void EnableDpiAwareness() {
@@ -924,6 +972,7 @@ static int GetMonitorRefreshHz(const wchar_t* deviceName) {
 }
 
 static double ActiveElapsedSec() {
+    if (g_qpcFreq.QuadPart <= 0) return 0.0;
     LARGE_INTEGER now{};
     QueryPerformanceCounter(&now);
     int64_t ticks = now.QuadPart - g_startQpc.QuadPart - g_pauseOffsetQpc;
@@ -933,13 +982,20 @@ static double ActiveElapsedSec() {
 
 static void RenderFrame(ScrWindowState* s) {
     if (!s || !s->pixels || s->bufW <= 0 || s->bufH <= 0) return;
+    GdiFlush();
     double elapsed = ActiveElapsedSec();
     int pool = g_settings.turboMode ? kTotalCount : kStandardCount;
     int pattern = (g_settings.fixedPatternIndex >= 0 && g_settings.fixedPatternIndex < kTotalCount)
         ? g_settings.fixedPatternIndex
-        : PosMod(static_cast<int>(elapsed / g_settings.switchSeconds), pool);
-    s->renderer.Render(s->pixels, s->bufW, s->bufH, pattern, elapsed, g_settings.turboMode);
-    s->hasFrame = true;
+        : WrapOffset(std::floor(elapsed / g_settings.switchSeconds), pool);
+    try {
+        s->renderer.Render(s->pixels, s->bufW, s->bufH, pattern, elapsed, g_settings.turboMode);
+        s->hasFrame = true;
+    } catch (const std::exception&) {
+        s->hasFrame = false;
+    } catch (...) {
+        s->hasFrame = false;
+    }
 }
 
 static void RequestExitAll() {
@@ -968,8 +1024,27 @@ static void TogglePauseAll() {
         if (!g_cursorHidden) { ShowCursor(FALSE); g_cursorHidden = true; }
     }
     for (HWND h : g_scrWindows) {
-        InvalidateRect(h, nullptr, FALSE);
+        if (IsWindow(h)) InvalidateRect(h, nullptr, FALSE);
     }
+}
+
+static bool CheckMouseMovedExit() {
+    if (g_settings.repairMode || g_exiting) return false;
+    if (!g_mouseInit) {
+        g_mouseInit = (GetCursorPos(&g_initMouse) != FALSE);
+        return false;
+    }
+    LARGE_INTEGER now{};
+    QueryPerformanceCounter(&now);
+    if (g_qpcFreq.QuadPart > 0 && now.QuadPart - g_startQpc.QuadPart > g_qpcFreq.QuadPart / 2) {
+        POINT cur{};
+        if (GetCursorPos(&cur) &&
+            (std::abs(cur.x - g_initMouse.x) > 10 || std::abs(cur.y - g_initMouse.y) > 10)) {
+            RequestExitAll();
+            return true;
+        }
+    }
+    return false;
 }
 
 static LRESULT CALLBACK ScrWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
@@ -986,23 +1061,98 @@ static LRESULT CALLBACK ScrWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lP
                 RECT rc{};
                 GetClientRect(hwnd, &rc);
                 HDC hdc = GetDC(hwnd);
-                s->EnsureDib(hdc, rc.right - rc.left, rc.bottom - rc.top);
-                ReleaseDC(hwnd, hdc);
+                if (hdc) {
+                    s->EnsureDib(hdc, rc.right - rc.left, rc.bottom - rc.top);
+                    ReleaseDC(hwnd, hdc);
+                }
                 RenderFrame(s);
                 SetTimer(hwnd, kTimerId, s->refreshMs, nullptr);
+                if (!s->isPreview && s->isPrimary) {
+                    s->powerNotify = RegisterPowerSettingNotification(
+                        hwnd, &kGuidConsoleDisplayState, DEVICE_NOTIFY_WINDOW_HANDLE);
+                }
             }
             return 0;
         }
         case WM_SIZE: {
-            if (s) {
+            if (s && wParam != SIZE_MINIMIZED) {
                 int w = LOWORD(lParam);
                 int h = HIWORD(lParam);
-                HDC hdc = GetDC(hwnd);
-                s->EnsureDib(hdc, w, h);
-                ReleaseDC(hwnd, hdc);
-                if (!g_paused) RenderFrame(s);
+                if (w > 0 && h > 0) {
+                    HDC hdc = GetDC(hwnd);
+                    if (hdc) {
+                        s->EnsureDib(hdc, w, h);
+                        ReleaseDC(hwnd, hdc);
+                    }
+                    if (!g_paused && !g_displayOff) {
+                        RenderFrame(s);
+                        InvalidateRect(hwnd, nullptr, FALSE);
+                    } else {
+                        s->hasFrame = false;
+                    }
+                }
             }
             return 0;
+        }
+        case WM_POWERBROADCAST: {
+            if (s && !s->isPreview) {
+                bool wasOff = g_displayOff;
+                if (wParam == PBT_APMSUSPEND) {
+                    g_displayOff = true;
+                } else if (wParam == PBT_APMRESUMEAUTOMATIC || wParam == PBT_APMRESUMESUSPEND) {
+                    g_displayOff = false;
+                } else if (wParam == PBT_POWERSETTINGCHANGE && lParam) {
+                    auto* pbs = reinterpret_cast<POWERBROADCAST_SETTING*>(lParam);
+                    if (pbs->DataLength >= sizeof(DWORD) &&
+                        std::memcmp(&pbs->PowerSetting, &kGuidConsoleDisplayState, sizeof(GUID)) == 0) {
+                        DWORD state = 0;
+                        std::memcpy(&state, pbs->Data, sizeof(DWORD));
+                        g_displayOff = (state == 0);
+                    }
+                }
+                if (wasOff && !g_displayOff) {
+                    for (HWND h : g_scrWindows) {
+                        if (!IsWindow(h)) continue;
+                        auto* ws = reinterpret_cast<ScrWindowState*>(GetWindowLongPtrW(h, GWLP_USERDATA));
+                        if (ws) {
+                            ws->hasFrame = false;
+                            ws->paintPending = false;
+                        }
+                        InvalidateRect(h, nullptr, FALSE);
+                    }
+                }
+                return TRUE;
+            }
+            break;
+        }
+        case WM_DISPLAYCHANGE: {
+            if (s && !s->isPreview) {
+                HMONITOR hMon = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+                MONITORINFOEXW mi{};
+                mi.cbSize = sizeof(mi);
+                if (hMon && GetMonitorInfoW(hMon, &mi)) {
+                    const RECT& r = mi.rcMonitor;
+                    int w = r.right - r.left;
+                    int h = r.bottom - r.top;
+                    if (w > 0 && h > 0) {
+                        SetWindowPos(hwnd, HWND_TOPMOST, r.left, r.top, w, h,
+                            SWP_NOACTIVATE | SWP_SHOWWINDOW);
+                        HDC hdc = GetDC(hwnd);
+                        if (hdc) {
+                            s->EnsureDib(hdc, w, h);
+                            ReleaseDC(hwnd, hdc);
+                        }
+                        int hz = GetMonitorRefreshHz(mi.szDevice);
+                        s->refreshMs = static_cast<UINT>(std::max(4, static_cast<int>(std::lround(1000.0 / hz))));
+                        SetTimer(hwnd, kTimerId, s->refreshMs, nullptr);
+                        s->hasFrame = false;
+                        s->paintPending = false;
+                        InvalidateRect(hwnd, nullptr, FALSE);
+                    }
+                }
+                return 0;
+            }
+            break;
         }
         case WM_ERASEBKGND:
             return 1;
@@ -1018,10 +1168,31 @@ static LRESULT CALLBACK ScrWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lP
                 DestroyWindow(hwnd);
                 return 0;
             }
-            if (!g_paused) {
-                RenderFrame(s);
-                InvalidateRect(hwnd, nullptr, FALSE);
-                UpdateWindow(hwnd);
+            if (!s->isPreview && CheckMouseMovedExit()) {
+                return 0;
+            }
+            if (!g_paused && !g_displayOff) {
+                if (s->paintPending && !GetUpdateRect(hwnd, nullptr, FALSE)) {
+                    s->paintPending = false;
+                }
+                if (!s->paintPending) {
+                    RECT rc{};
+                    GetClientRect(hwnd, &rc);
+                    int cw = rc.right - rc.left;
+                    int ch = rc.bottom - rc.top;
+                    if (cw > 0 && ch > 0 && (!s->pixels || !s->memDC || s->bufW != cw || s->bufH != ch)) {
+                        HDC hdc = GetDC(hwnd);
+                        if (hdc) {
+                            s->EnsureDib(hdc, cw, ch);
+                            ReleaseDC(hwnd, hdc);
+                        }
+                    }
+                    if (s->pixels && s->memDC) {
+                        RenderFrame(s);
+                        s->paintPending = true;
+                        InvalidateRect(hwnd, nullptr, FALSE);
+                    }
+                }
             }
             return 0;
         }
@@ -1029,6 +1200,7 @@ static LRESULT CALLBACK ScrWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lP
             PAINTSTRUCT ps{};
             HDC hdc = BeginPaint(hwnd, &ps);
             if (s) {
+                s->paintPending = false;
                 if (g_paused && !s->isPreview) {
                     RECT rc{};
                     GetClientRect(hwnd, &rc);
@@ -1036,7 +1208,7 @@ static LRESULT CALLBACK ScrWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lP
                     if (s->isPrimary) {
                         HFONT hf = CreateFontW(-20, 0, 0, 0, FW_BOLD, FALSE, FALSE, FALSE,
                             DEFAULT_CHARSET, 0, 0, CLEARTYPE_QUALITY, 0, L"Segoe UI");
-                        HFONT oldF = static_cast<HFONT>(SelectObject(hdc, hf));
+                        HFONT oldF = hf ? static_cast<HFONT>(SelectObject(hdc, hf)) : nullptr;
                         SetBkMode(hdc, TRANSPARENT);
                         SetTextColor(hdc, RGB(180, 200, 220));
                         const wchar_t* text = L"PAUSED\nTo resume: Space or Left Click\nTo exit: ESC or Right Click";
@@ -1046,10 +1218,17 @@ static LRESULT CALLBACK ScrWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lP
                         RECT draw = rc;
                         draw.top = rc.top + ((rc.bottom - rc.top) - th) / 2;
                         DrawTextW(hdc, text, -1, &draw, DT_CENTER);
-                        SelectObject(hdc, oldF);
-                        DeleteObject(hf);
+                        if (hf) {
+                            if (oldF) SelectObject(hdc, oldF);
+                            DeleteObject(hf);
+                        }
                     }
                 } else {
+                    if (!s->pixels || !s->memDC) {
+                        RECT rc{};
+                        GetClientRect(hwnd, &rc);
+                        s->EnsureDib(hdc, rc.right - rc.left, rc.bottom - rc.top);
+                    }
                     if (!s->hasFrame) RenderFrame(s);
                     if (s->memDC && s->bufW > 0 && s->bufH > 0) {
                         BitBlt(hdc, 0, 0, s->bufW, s->bufH, s->memDC, 0, 0, SRCCOPY);
@@ -1086,21 +1265,21 @@ static LRESULT CALLBACK ScrWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lP
             }
             break;
         case WM_MOUSEMOVE:
-            if (s && !s->isPreview && !g_settings.repairMode && g_mouseInit) {
-                LARGE_INTEGER now{};
-                QueryPerformanceCounter(&now);
-                if (now.QuadPart - g_startQpc.QuadPart > g_qpcFreq.QuadPart / 2) {
-                    POINT cur{};
-                    GetCursorPos(&cur);
-                    if (std::abs(cur.x - g_initMouse.x) > 10 || std::abs(cur.y - g_initMouse.y) > 10) {
-                        RequestExitAll();
-                    }
-                }
+            if (s && !s->isPreview) {
+                CheckMouseMovedExit();
                 return 0;
             }
             break;
+        case WM_CLOSE:
+            if (s && s->isPreview) DestroyWindow(hwnd);
+            else RequestExitAll();
+            return 0;
         case WM_DESTROY: {
             KillTimer(hwnd, kTimerId);
+            if (s && s->powerNotify) {
+                UnregisterPowerSettingNotification(s->powerNotify);
+                s->powerNotify = nullptr;
+            }
             auto it = std::find(g_scrWindows.begin(), g_scrWindows.end(), hwnd);
             if (it != g_scrWindows.end()) g_scrWindows.erase(it);
             delete s;
@@ -1173,12 +1352,17 @@ static int RunScreenSaver(HINSTANCE hInst) {
         return 0;
     }
 
+    g_paused = false;
+    g_pauseStartQpc = 0;
+    g_pauseOffsetQpc = 0;
+    g_exiting = false;
+    g_displayOff = false;
+
     timeBeginPeriod(1);
     QueryPerformanceFrequency(&g_qpcFreq);
     QueryPerformanceCounter(&g_startQpc);
     g_sharedSeed = static_cast<uint32_t>(GetTickCount64());
-    GetCursorPos(&g_initMouse);
-    g_mouseInit = true;
+    g_mouseInit = (GetCursorPos(&g_initMouse) != FALSE);
 
     if (!RegisterScrClass(hInst)) {
         timeEndPeriod(1);
@@ -1216,6 +1400,12 @@ static int RunScreenSaver(HINSTANCE hInst) {
 static int RunPreview(HINSTANCE hInst, HWND previewHwnd) {
     if (!previewHwnd || !IsWindow(previewHwnd)) return 0;
     if (!RegisterScrClass(hInst)) return 1;
+
+    g_paused = false;
+    g_pauseStartQpc = 0;
+    g_pauseOffsetQpc = 0;
+    g_exiting = false;
+    g_displayOff = false;
 
     QueryPerformanceFrequency(&g_qpcFreq);
     QueryPerformanceCounter(&g_startQpc);
@@ -1284,10 +1474,13 @@ static LRESULT CALLBACK CfgWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lP
             return TRUE;
         }
         case WM_CREATE: {
+            UINT dpi = 96;
             HDC hdc = GetDC(hwnd);
-            UINT dpi = static_cast<UINT>(GetDeviceCaps(hdc, LOGPIXELSY));
-            ReleaseDC(hwnd, hdc);
-            if (dpi == 0) dpi = 96;
+            if (hdc) {
+                dpi = static_cast<UINT>(GetDeviceCaps(hdc, LOGPIXELSY));
+                ReleaseDC(hwnd, hdc);
+                if (dpi == 0) dpi = 96;
+            }
             auto S = [dpi](int v) { return ScaleDpi(v, dpi); };
 
             c->font = CreateFontW(-S(12), 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE,
@@ -1299,7 +1492,7 @@ static LRESULT CALLBACK CfgWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lP
                 int x, int y, int w, int h, int id, HFONT f) -> HWND {
                 HWND hw = CreateWindowExW(ex, cls, txt, WS_CHILD | WS_VISIBLE | style,
                     S(x), S(y), S(w), S(h), hwnd, reinterpret_cast<HMENU>(static_cast<intptr_t>(id)), nullptr, nullptr);
-                SendMessageW(hw, WM_SETFONT, reinterpret_cast<WPARAM>(f), TRUE);
+                if (f) SendMessageW(hw, WM_SETFONT, reinterpret_cast<WPARAM>(f), TRUE);
                 return hw;
             };
 
@@ -1405,10 +1598,13 @@ static int RunSettings(HINSTANCE hInst, HWND ownerHwnd) {
     wc.lpszClassName = kCfgClass;
     RegisterClassExW(&wc);
 
+    UINT dpi = 96;
     HDC scrDC = GetDC(nullptr);
-    UINT dpi = static_cast<UINT>(GetDeviceCaps(scrDC, LOGPIXELSY));
-    ReleaseDC(nullptr, scrDC);
-    if (dpi == 0) dpi = 96;
+    if (scrDC) {
+        dpi = static_cast<UINT>(GetDeviceCaps(scrDC, LOGPIXELSY));
+        ReleaseDC(nullptr, scrDC);
+        if (dpi == 0) dpi = 96;
+    }
 
     RECT rc{ 0, 0, ScaleDpi(430, dpi), ScaleDpi(294, dpi) };
     DWORD style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU;
